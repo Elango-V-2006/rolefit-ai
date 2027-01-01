@@ -1,42 +1,73 @@
-# RoleFit — AI Resume & Job Match Analyzer
+# RESUMIND AI
 
-[Open the live demo](https://rolefit-ai-elango.vercel.app/)
+**Your Resume. Your Skills. Your Next Opportunity.**
 
-A responsive portfolio project that compares a resume with a job description, identifies matching and missing skills, and suggests interview questions. Basic analysis runs without an API key. Optional Gemini feedback provides a personalized review.
+[Open the career workspace](https://resumind-ai-elango.vercel.app/) · [Audit and test results](docs/verification.md)
 
-## Try it
+A job description lists requirements but rarely explains how to demonstrate them. RESUMIND connects recognized requirements to lines in a resume, shows the scoring calculation, and gives candidates a place to edit, practice and track applications.
 
-Choose **Try an example**. The resume covers Python, Flask and Git. The job also asks for Docker, so the preview shows 75%. Add Docker to the sample resume and the score updates to 100%. Choose **Analyze my match** to review the gaps and practice questions.
+![Landing page](docs/home.jpg)
 
-The preview uses the same vocabulary as Flask and runs in the browser. Uploaded documents are read on submission. Gemini appears only when configured.
+### Try it
 
-## Run locally
+Choose **Analyze my resume → Try example → Compare a job**. Edit the description to see live overlap, then calculate the weighted results. Expand a category to inspect the evidence. Use the builder to edit sections, reorder them and export a Word file or print to PDF.
 
-Requires Python 3.10+.
+Guests can analyze text, PDF and DOCX files. Sign in to save reports and versions, track applications, practice interview answers or chat with Gemini. The AI buttons send selected text to Google. Review all edits before applying them.
 
-```bash
+![Job comparison using a synthetic engineering resume](docs/match.jpg)
+
+### Architecture
+
+```mermaid
+flowchart TD
+  UI[Browser workspace] --> F[Flask API]
+  UI --> A[Supabase Auth]
+  UI --> D[PostgreSQL with RLS]
+  UI --> S[Private Storage]
+  F --> P[PDF and DOCX extraction]
+  P --> M[Evidence and scoring]
+  F --> A
+  F --> Q[Postgres quota and metrics]
+  F --> G[Gemini]
+```
+
+- **app.py** serves the workspace, versioned API, upload and Word export. The original /api/analyze endpoint remains for basic skills comparisons.
+- **analysis_engine.py** parses labeled sections and calculates coverage. Required skills have 35 points, experience 25, education 15, projects 15 and keywords 10. Introductory mentions earn half credit. Categories without targets are excluded and weights normalized. When only preferred skills are recognized they become the comparison set. A stated years requirement accounts for half the experience component. Degree matching checks labels, without inferring equivalencies. The keyword component uses up to 80 distinct longer terms.
+- **services.py** validates provider output, retries selected errors and connects to Supabase with a user token. The model never sets the score.
+- **templates/** and **static/** contain the responsive client and a pinned copy of Supabase JS 2.121.0 with its license. **supabase/migrations/** contains the original schema and quota definitions.
+- **tests/** contains Flask tests, a browser journey and database checks.
+
+### Local setup
+
+Use Python 3.12 and Node 24 for the optional browser and PostgreSQL tests.
+
+```sh
 python -m venv .venv
-# macOS/Linux
 source .venv/bin/activate
-# Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 python app.py
 ```
 
-Open http://127.0.0.1:5000. Upload a PDF, DOCX, or TXT resume (up to 4 MB), or paste resume text, then paste the job description.
+Visit http://127.0.0.1:5000. On Windows activate with .venv\\Scripts\\activate. Export variables listed in .env.example into the process before starting. Only the Supabase URL and publishable key are intended for browser use. Keep GEMINI_API_KEY in server secrets. GEMINI_MODEL is optional. No service role is required.
 
-## Optional AI feedback
+### Database and release
 
-Set `GEMINI_API_KEY` as an environment variable on the server and restart. On Windows PowerShell use `$env:GEMINI_API_KEY="your-key"`; on macOS/Linux use `export GEMINI_API_KEY="your-key"`. Never commit keys. Check the optional AI box to send resume and job text to Google Gemini. Google's terms and pricing apply. Do not use real personal data without consent.
+The Mumbai production database already has resumind_core and ai_quota. Do not replay the snapshots there. For a new isolated development database, apply 001.sql then 002.sql once. Configure the Auth site URL, allowed recovery URLs and email verification. Assign the admin role only through trusted app_metadata. Never grant it via editable profile metadata.
 
-The default score is the percentage of recognized job skills also found in the resume, using a fixed vocabulary and simple aliases. It is not an ATS score or a hiring prediction, and may miss skills or context. Suggestions must be fact-checked; never invent experience. Scanned PDFs require OCR and are not supported. The app does not persist submissions; your hosting provider or AI provider may have their own logs and retention policies.
+Deploy the repository root as Flask to the existing resumind-ai-elango project on Vercel. Preserve the production variables. Check /api/v1/health and exercise both an ordinary and admin account. This release was deployed from source files. Git auto-deployment is not assumed.
 
-## Test
+### Testing
 
-```bash
+```sh
+pip install reportlab
 python -m unittest discover -s tests -v
+npm install --no-save @playwright/test @sparticuz/chromium @electric-sql/pglite tsx
+python tests/run_browser.py
+node --import tsx --test tests/db.test.ts
 ```
 
-## Deploy
+The browser runner starts Flask locally and writes synthetic screenshots to docs. Set CHROME to a local Chromium binary if needed. Run tests/isolation.sql only in an authorized Supabase SQL session. It uses synthetic identities and rolls back.
 
-Use any Python web host with `pip install -r requirements.txt` and start command `gunicorn app:app`. Configure `GEMINI_API_KEY` privately if AI is needed. Set appropriate request limits, rate limits and privacy policies before a public launch. Do not enable debug mode in production.
+### Boundaries
+
+The readability checklist is a heuristic, not a vendor ATS result or hiring prediction. Text-based files only, up to 4 MB and 30 PDF pages. The skill vocabulary and English heading rules can miss context, negation and nonstandard formatting. Review evidence manually. Raw files go to Flask for extraction. Cloud saving is explicit. Remove personal details before AI use. Limit AI to five calls per minute and thirty per day per user. Before broader release, add perimeter limits on guest processing, sandboxed parsing, transactional multi-table saves and repeatable hosted account tests.

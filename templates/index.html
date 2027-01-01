@@ -1,10 +1,191 @@
-<!DOCTYPE html>
-<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="description" content="Compare your resume with a job description and find your next step."><title>RoleFit — Find your fit</title><link rel="stylesheet" href="/static/style.css"></head>
-<body><header><a class="brand" href="/"><span class="brand-icon">✳</span> rolefit<span class="brand-dot">.</span></a><span class="header-label"><span class="pulse"></span> YOUR CAREER TOOLKIT</span></header>
-<main><div class="hero"><div class="eyebrow"><span>✦</span> RESUME & JOB MATCH ANALYZER</div><h1>How well does your resume<br><em>match the job?</em></h1><p>See how your resume aligns with a role, uncover missing skills, and walk into your next interview prepared.</p></div>
-<div class="preview"><output id="live" aria-live="polite">Live skill match · Add both texts to begin</output><button class="secondary" id="sample" type="button">Try an example ↗</button></div><script id="vocab" type="application/json">{{ vocabulary|tojson }}</script><div class="steps" hidden><div><b>01</b><span>ADD YOUR RESUME</span></div><i></i><div><b>02</b><span>PASTE THE JOB</span></div><i></i><div><b>03</b><span>GET YOUR INSIGHTS</span></div></div>
-<form id="form"><div class="columns"><section class="card"><div class="card-head"><div class="icon">↥</div><div><span class="section-tag">STEP 01</span><h2>Your resume</h2></div></div><p class="muted">Upload your resume or paste the text below.</p><label class="drop" for="file"><span class="upload-icon">↑</span><strong id="filename">Choose a file to upload</strong><small>PDF, DOCX or TXT · up to 4 MB</small></label><input id="file" type="file" accept=".pdf,.docx,.txt" hidden><div class="or"><span>OR PASTE TEXT</span></div><label class="sr" for="resume">Resume text</label><textarea maxlength="50000" id="resume" placeholder="Paste your resume here..."></textarea><small class="hint">Uploading a file takes priority over pasted text.</small></section>
-<section class="card"><div class="card-head"><div class="icon purple">▤</div><div><span class="section-tag">STEP 02</span><h2>The job description</h2></div></div><p class="muted">Paste the role you're interested in below.</p><label class="sr" for="job">Job description</label><textarea maxlength="30000" id="job" class="job" placeholder="Paste the full job description here, including responsibilities and requirements..."></textarea><div class="tip"><span>✧</span><div><b>A little tip</b><br>Include the skills and requirements section for a more useful comparison.</div></div></section></div>
-<div class="action"><button type="button" class="secondary" id="clear">Clear inputs</button><div {% if not ai_enabled %}hidden{% endif %}><label class="toggle"><input id="ai" type="checkbox"><span> Add Gemini AI feedback</span></label><p>Optional · requires a server-side API key · sends your text to Google</p></div><button type="submit" id="submit">Analyze my match <span>↗</span></button></div><p class="privacy">⌁ &nbsp; Your text is processed for this analysis and is not saved by this app.</p><div id="error" role="alert" hidden></div></form>
-<section id="results" hidden aria-live="polite"><div class="result-title"><div><div class="eyebrow">✦ &nbsp; YOUR RESULTS</div><h2>Your match, at a glance.</h2><p class="muted">A starting point for making your application stronger.</p></div><button id="reset" class="secondary">Edit inputs ↗</button></div><div class="result-grid"><div class="score-card"><div class="score-label">SKILL MATCH</div><div class="score" id="score"></div><p id="score-note"></p><small>Based on a limited list of recognized skills, not a hiring prediction.</small></div><div class="card result-card"><h3>✓ &nbsp; Matching skills</h3><p class="muted">Skills found in both your resume and the job description.</p><div id="matched" class="chips"></div><h3 class="missing-heading">✧ &nbsp; Skills to explore</h3><p class="muted">Recognized in the job description but not found in your resume.</p><div id="missing" class="chips missing"></div></div></div><div class="columns result-lower"><div class="card"><div class="section-tag">YOUR NEXT STEPS</div><h3>Make your resume stronger</h3><ul id="tips"></ul></div><div class="card"><div class="section-tag">PRACTICE MAKES PROGRESS</div><h3>Prepare for the conversation</h3><ul id="questions"></ul></div></div><div class="card ai-result" id="ai-result" hidden><div class="section-tag">GEMINI AI FEEDBACK</div><h3>Your personalized review</h3><p id="ai-summary"></p><h4>Suggestions</h4><ul id="ai-suggestions"></ul><h4>Interview questions</h4><ul id="ai-questions"></ul><small>AI can make mistakes. Review its suggestions before using them.</small></div></section>
-</main><footer><span class="brand">✳ &nbsp;rolefit<span class="brand-dot">.</span></span><span>Built for your next chapter. ✳</span></footer><script src="/static/app.js"></script></body></html>
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>RESUMIND AI • Career workspace</title>
+    <link rel="stylesheet" href="/static/style.css" />
+    <script
+      defer
+      src="/static/sdk.js"
+      integrity="sha384-8iyj9fdzaHyaEbnrpV+/XO7DfQDpyCLUCXjvf8ZUSCdo2V6Tl2aFEkgp+PKsaN+p"
+      crossorigin="anonymous"
+    ></script>
+    <script defer src="/static/app.js"></script>
+  </head>
+  <body data-terms='{{ terms|tojson }}' data-url="{{url}}" data-key="{{pk}}">
+    <header>
+      <a href="#Home" class="logo">◈ RESUMIND <strong>AI</strong></a>
+      <div class="row" id="account"></div>
+    </header>
+    <main>
+      <div id="hero">
+        <div class="landing">
+          <div class="stack">
+            <span class="tag">Your career workspace</span>
+            <h1>
+              Your Resume.<br />Your Skills.<br /><em
+                >Your Next Opportunity.</em
+              >
+            </h1>
+            <p>
+              See how your experience fits a role. Trace each match back to your
+              resume, close gaps and rehearse your interview.
+            </p>
+            <div class="row">
+              <a href="#Upload" class="primary btn">Analyze my resume ↗</a
+              ><a class="btn" href="#Builder">Build a resume</a>
+            </div>
+            <small>Try the analyzer without signing up.</small>
+          </div>
+          <svg
+            viewBox="0 0 500 450"
+            width="100%"
+            aria-label="Illustration of a resume being scanned"
+            role="img"
+          >
+            <defs>
+              <linearGradient id="glass" x2="1" y2="1">
+                <stop stop-color="#285593" />
+                <stop offset="1" stop-color="#081636" />
+              </linearGradient>
+              <linearGradient id="beam">
+                <stop stop-color="#0af" stop-opacity="0" />
+                <stop offset=".5" stop-color="cyan" />
+                <stop offset="1" stop-color="#0af" stop-opacity="0" />
+              </linearGradient>
+            </defs>
+            <circle cx="250" cy="220" r="150" stroke="#2a4772" fill="none" />
+            <circle cx="250" cy="220" r="185" stroke="#2a4772" fill="none" />
+            <circle cx="250" cy="220" r="215" stroke="#2a4772" fill="none" />
+            <g transform="rotate(9 250 220)">
+              <rect
+                x="152"
+                y="59"
+                width="245"
+                height="320"
+                rx="24"
+                fill="#142f68"
+                stroke="#3461ab"
+              />
+            </g>
+            <g transform="rotate(-7 250 220)">
+              <rect
+                x="118"
+                y="59"
+                width="245"
+                height="320"
+                rx="20"
+                fill="url(#glass)"
+                stroke="#65baff"
+              />
+              <circle cx="170" cy="120" r="26" fill="#569ffc" />
+              <path d="M155 133q15-25 30 0" fill="#bafaff" />
+              <circle cx="170" cy="113" r="8" fill="#bafaff" />
+              <rect
+                x="210"
+                y="108"
+                width="90"
+                height="9"
+                rx="4"
+                fill="#90caff"
+              />
+              <rect
+                x="210"
+                y="127"
+                width="90"
+                height="9"
+                rx="4"
+                fill="#90caff"
+              />
+              <rect
+                x="145"
+                y="175"
+                width="136"
+                height="9"
+                rx="4"
+                fill="#90caff"
+              />
+              <rect
+                x="145"
+                y="193"
+                width="185"
+                height="9"
+                rx="4"
+                fill="#90caff"
+              />
+              <rect
+                x="145"
+                y="211"
+                width="136"
+                height="9"
+                rx="4"
+                fill="#90caff"
+              />
+              <rect
+                x="145"
+                y="260"
+                width="136"
+                height="9"
+                rx="4"
+                fill="#90caff"
+              />
+              <rect
+                x="145"
+                y="278"
+                width="185"
+                height="9"
+                rx="4"
+                fill="#90caff"
+              />
+              <rect
+                x="145"
+                y="296"
+                width="136"
+                height="9"
+                rx="4"
+                fill="#90caff"
+              />
+              <rect
+                x="145"
+                y="333"
+                width="136"
+                height="9"
+                rx="4"
+                fill="#90caff"
+              />
+            </g>
+            <path d="M10 234H490" stroke="url(#beam)" stroke-width="6" />
+            <g transform="translate(306 266)">
+              <rect
+                width="132"
+                height="92"
+                rx="18"
+                fill="#0d2646"
+                stroke="#41cfff"
+              />
+              <rect x="22" y="48" width="15" height="28" fill="#58eaff" />
+              <rect x="46" y="32" width="15" height="44" fill="#58eaff" />
+              <rect x="70" y="40" width="15" height="36" fill="#58eaff" />
+              <rect x="94" y="16" width="15" height="60" fill="#58eaff" />
+            </g>
+          </svg>
+        </div>
+        <section>
+          <a class="tile" href="#Match">◎ &nbsp; Compare a job</a
+          ><a class="tile" href="#Interview">◉ &nbsp; Practice an interview</a
+          ><a class="tile" href="#Tracker">▥ &nbsp; Track applications</a>
+        </section>
+      </div>
+      <div id="space" class="workspace" hidden>
+        <nav id="nav"></nav>
+        <div style="min-width: 0">
+          <div class="tag" id="mode"></div>
+          <h2 id="title"></h2>
+          <div id="view" class="stack"></div>
+        </div>
+      </div>
+      <output id="notice" role="status"></output>
+    </main>
+  </body>
+</html>
