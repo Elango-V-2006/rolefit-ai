@@ -1,5 +1,7 @@
 # RoleFit — AI Resume & Job Match Analyzer
 
+[Open the live demo](https://rolefit-ai-elango.vercel.app/)
+
 A responsive portfolio project that compares a resume with a job description, identifies matching and missing skills, and suggests interview questions. Basic analysis runs without an API key. Optional Gemini feedback provides a personalized review.
 
 ## Try it
