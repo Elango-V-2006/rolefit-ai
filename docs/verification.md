@@ -1,28 +1,33 @@
-# Upgrade audit and acceptance checklist
+# RESUMIND AI acceptance report
 
-The source baseline is main at 95c1b29 in Elango-V-2006/rolefit-ai. The branch search returned main. The original Flask application had one template, a JS client, stylesheet, dependency list, four tests and a README. It handled text, PDF and DOCX, aliases and a flat match percentage. The original Gemini path allowed unauthenticated calls and discarded the basic report on provider failure. There was no database connection, identity check, persistent editor, tracker or private workspace. The original site and dedicated RESUMIND hosting project were separate.
+Production target [resumind-ai-elango](https://resumind-ai-elango.vercel.app) · Flask on Vercel · existing Supabase project · synthetic candidate data only.
 
-The existing extraction and matching helpers, legacy basic API, example, live comparison and four tests are retained. The replacement client uses Flask, the Supabase browser SDK and existing private tables. No database migrations were replayed. The two SQL snapshots correspond to the installed resumind_core and ai_quota migrations. No additional database was required.
+## Executed checks
 
-| Area | Result | Evidence and remaining work |
-| --- | --- | --- |
-| Production | PASS | Vercel deployment dpl_3tPkzfQjxutWsZrFezKz3xsxBvTE returned 200 for /, /static/app.js, /static/sdk.js and /api/v1/health. |
-| Provider | PARTIAL | Production returned a validated Gemini answer to a synthetic interview tip on the initial Flask deployment. The temporary check was removed and returns 404. Signed-in prompts have not been accepted end to end. |
-| Analysis | PASS | Nine Python tests passed including PDF extraction, text, aliases, invalid files, score weighting, quota denial and unauthorized calls. |
-| Browser | PASS | Local Chromium ran the sample, weighted match, gaps, editing, DOCX export and re-import and a 390px overflow assertion. |
-| Database | PASS | Hosted rollback test verified owner reads, second-user denial for resumes and applications, non-admin rejection, five allowed requests and sixth denial. Local PGlite test passed foreign-key isolation and account cascade. |
-| Storage | PARTIAL | Private bucket and UID folder policy inspected. Authenticated file upload, download and denial with two live sessions pending. |
-| Auth | PARTIAL | Production health reached Supabase Auth settings. Registration, inbox verification, password recovery, persistence, logout and deletion need controlled test accounts. |
-| Workspace | PARTIAL | Save, reopen, chat, interview feedback, tracker CRUD, profile and admin statistics implemented. Test these with signed-in accounts before commercial use. Browser print to PDF needs visual acceptance. |
-| Monitoring | PARTIAL | Health and application activity counters available. User-owned activity records are not tamper-proof billing or monitoring data. |
+| Status | Scope | Observed evidence |
+|---|---|---|
+| PASS | Authentication service | Two separate Gmail aliases received Supabase signup emails. Both tokens verified. Recovery mail arrived and the first account changed password, logged in and refreshed its token. Browser session persisted across reload and saved data survived logout and login. Email quota initially returned 429 and later cleared. |
+| PASS | Documents | Live PDF and DOCX analysis returned HTTP 200 and scored the fixture 78. Browser saved the PDF, downloaded it, replaced it with DOCX and deleted the record and object. |
+| PASS | Storage isolation | Two confirmed accounts exercised both formats. Owner bytes matched. Anonymous and second-user reads and second-user overwrites failed. Short-lived signed downloads worked and fresh requests after expiry and deletion failed. |
+| PASS | Review and match | Real Gemini review, weighted match, skill gaps and report saving exercised in Chromium. Two prompt-instruction sentinel checks passed for review and chat. |
+| PASS | Interview and assistant core loop | Real questions, answer evaluation, persisted conversation, dashboard and subsequent deletion of session and thread. |
+| PASS | Tracker | Created and updated a synthetic role, found it after signing back in, searched, filtered, sorted and deleted it. Dashboard reflected one application, one upload and one mock interview. |
+| PASS | Builder | Saved a version, downloaded a production PDF and checked extracted text. Rendered the first page of a four-page export. Local tests exercise three themes and pagination. Local DOCX round trip passed. |
+| PASS | Access controls | Live unauthenticated request returned 401 and non-admin request returned 403. Hosted rollback SQL exercised role checks, admin audit, the sixth request being denied and owner isolation for private rows. Migration 003 applied. |
+| PASS | Regression | 14 of 14 Python tests and 1 of 1 embedded PostgreSQL test passed. Local Chromium workflow and mobile checks passed. Hosted Chromium used a network relay to forward real browser requests. The main journey ran before the final download changes. Follow-up checks covered login, mobile width, reload, signed download, replacement, tracker controls, deletion and logout on the newer deployment. |
 
-## Hosted acceptance procedure
+## Remaining coverage and limits
 
-1. Use two dedicated verified test accounts. Sign in as A, refresh, upload a synthetic file, save a report and reopen it from Dashboard.
-2. Compare a real role, inspect each component, save a version, restore it and compare PDF and DOCX exports.
-3. Ask for a review, approve a rewrite, complete a mock interview and reopen the chat. Confirm saved history after logout and login.
-4. Create an application, filter by status, update its dates and remove it. Check persistence after a refresh.
-5. Sign in as B. Confirm A's private records and storage objects are inaccessible through both UI and API. Confirm admin denial. Use a separately authorized admin for aggregate metrics.
-6. Exercise recovery and deletion only on disposable test identities. Verify identity, rows and files are gone.
+- PARTIAL — Email tokens were verified via Supabase API. Full mail-client click-through, resend UI and natural session expiry were not all exercised. Configure custom SMTP for higher mail volume.
+- PARTIAL — One previously fetched URL returned cached bytes immediately after removal. The application requests signed downloads with a fresh nonce and no-store. Previously delivered copies cannot be recalled. Keep signed links private until expiry. Object and database mutations are separate operations.
+- PARTIAL — Dashboard counts were checked on a small dataset. Exhaustive time filters, all stages, speech input, draft recovery and chat retry were not covered in the hosted run.
+- PARTIAL — Admin SQL authorization was checked using transaction-local roles. No permanent admin was provisioned or signed in for a live browser test. Account controls cover AI access only.
+- PARTIAL — PDF themes use Latin fonts. Check exported glyphs before submission. Security checks cover specific assertions and do not certify all input or network conditions.
 
-![Mobile report](mobile.jpg)
+## Repeat with dedicated test identities
+
+1. Use two confirmed disposable users. Set RESUMIND_TEST_DIR to a private folder outside Git with files named 0 and 1. Each contains JSON fields email and password. Never publish these files.
+2. Run python tests/fixtures.py and python tests/storage_check.py. The storage check uploads unique keys and removes them in a finally block.
+3. Run node tests/hosted.cjs on a fresh account with no saved records. This creates real records, consumes provider quota and writes screenshots. Check the gallery for private information before sharing.
+4. Confirm counts after reload and login. Download the synthetic file, replace it, filter and remove the test application, delete the synthetic chat, interview and upload, then sign out. Remove any remaining synthetic versions through an authorized process.
+5. Run the local suites described in [README](../README.md). Use tests/isolation.sql only with permission and keep the rollback intact.

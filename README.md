@@ -10,7 +10,7 @@ A job description lists requirements but rarely explains how to demonstrate them
 
 ### Try it
 
-Choose **Analyze my resume → Try example → Compare a job**. Edit the description to see live overlap, then calculate the weighted results. Expand a category to inspect the evidence. Use the builder to edit sections, reorder them and export a Word file or print to PDF.
+Choose **Analyze my resume → Try example → Compare a job**. Edit the description to see live overlap, then calculate the weighted results. Expand a category to inspect the evidence. Use the builder to edit sections, reorder them and export a Word file or download a paginated PDF.
 
 Guests can analyze text, PDF and DOCX files. Sign in to save reports and versions, track applications, practice interview answers or chat with Gemini. The AI buttons send selected text to Google. Review all edits before applying them.
 
@@ -31,7 +31,7 @@ flowchart TD
   F --> G[Gemini]
 ```
 
-- **app.py** serves the workspace, versioned API, upload and Word export. The original /api/analyze endpoint remains for basic skills comparisons.
+- **app.py** serves the workspace, versioned API, upload, Word and PDF export. The original /api/analyze endpoint remains for basic skills comparisons.
 - **analysis_engine.py** parses labeled sections and calculates coverage. Required skills have 35 points, experience 25, education 15, projects 15 and keywords 10. Introductory mentions earn half credit. Categories without targets are excluded and weights normalized. When only preferred skills are recognized they become the comparison set. A stated years requirement accounts for half the experience component. Degree matching checks labels, without inferring equivalencies. The keyword component uses up to 80 distinct longer terms.
 - **services.py** validates provider output, retries selected errors and connects to Supabase with a user token. The model never sets the score.
 - **templates/** and **static/** contain the responsive client and a pinned copy of Supabase JS 2.121.0 with its license. **supabase/migrations/** contains the original schema and quota definitions.
@@ -52,7 +52,7 @@ Visit http://127.0.0.1:5000. On Windows activate with .venv\\Scripts\\activate. 
 
 ### Database and release
 
-The Mumbai production database already has resumind_core and ai_quota. Do not replay the snapshots there. For a new isolated development database, apply 001.sql then 002.sql once. Configure the Auth site URL, allowed recovery URLs and email verification. Assign the admin role only through trusted app_metadata. Never grant it via editable profile metadata.
+The Mumbai production database already has resumind_core, ai_quota and resumind_private_files_and_admin. Do not replay the snapshots there. For a new isolated development database, apply 001.sql, 002.sql and 003.sql once. Configure the Auth site URL, allowed recovery URLs and email verification. Assign the admin role only through trusted app_metadata. Never grant it via editable profile metadata.
 
 Deploy the repository root as Flask to the existing resumind-ai-elango project on Vercel. Preserve the production variables. Check /api/v1/health and exercise both an ordinary and admin account. This release was deployed from source files. Git auto-deployment is not assumed.
 
@@ -71,3 +71,21 @@ The browser runner starts Flask locally and writes synthetic screenshots to docs
 ### Boundaries
 
 The readability checklist is a heuristic, not a vendor ATS result or hiring prediction. Text-based files only, up to 4 MB and 30 PDF pages. The skill vocabulary and English heading rules can miss context, negation and nonstandard formatting. Review evidence manually. Raw files go to Flask for extraction. Cloud saving is explicit. Remove personal details before AI use. Limit AI to five calls per minute and thirty per day per user. Before broader release, add perimeter limits on guest processing, sandboxed parsing, transactional multi-table saves and repeatable hosted account tests.
+
+### Private workspace
+
+Use **Sign-up** and confirm the message from Supabase. **Resend verification email** accepts the same address. **Forgot password** sends a recovery link to the configured site origin. Recovery opens the password editor. Supabase JS manages the persisted session and refresh token. Set the Auth site URL to https://resumind-ai-elango.vercel.app and allow the exact trusted callback origin. Leave email confirmation enabled. The built-in sender has a low quota. For higher throughput configure an authenticated SMTP host, port, username, password, verified sender and appropriate Auth limits in Supabase.
+
+Save a report to retain the original in the private resumes bucket. The app restricts files to PDF, DOCX and TXT. Downloads use 60-second signed URLs. Replacements use new object keys. Deletion removes the source and cascades linked rows. Replacement does not rewrite earlier report scores. Files already downloaded or cached may remain accessible to a recipient. Document and metadata operations span two services, so a failed write can require reconciliation.
+
+Choose **Interview** with an analyzed resume. Specify a role, difficulty, category and optional description. Drafts save after a short pause. Resume a draft from interview history. Dictation is available on supporting browsers. Feedback is model-generated guidance. **Assistant** includes up to three recent exchanges in the selected thread. Switch, create or remove threads independently. **Tracker** records job links, resume versions and status transitions. Dashboard filters use creation dates. Use Refresh to fetch external changes. Counts use the records returned by Supabase and can be truncated at the configured row limit.
+
+Admin APIs validate the Supabase user on the server. An administrator can view aggregate activity and pseudonymous account IDs, pause AI access globally or per account and inspect recent audit events. The account view lists the most recent 100 users. It does not grant access to resume text. The role must be assigned by an authorized operator using trusted app metadata.
+
+### Screenshots from synthetic acceptance data
+
+[Login](docs/auth.jpg) · [Analysis](docs/analysis.jpg) · [Matching](docs/match.jpg) · [Gaps](docs/gaps.jpg) · [Interview](docs/interview.jpg) · [Assistant](docs/assistant.jpg) · [Tracker](docs/tracker.jpg) · [Dashboard](docs/dashboard.jpg) · [PDF](docs/pdf.jpg) · [Mobile](docs/mobile.jpg)
+
+### Hosted testing
+
+Use a fresh, confirmed QA identity only. The hosted test creates real data, makes Gemini calls, signs out and signs back in. Keep a permission-restricted directory outside the checkout in RESUMIND_TEST_DIR. In that directory place a private JSON file named 0 with email and password fields. Run python tests/fixtures.py then node tests/hosted.cjs. Review synthetic screenshots before publishing. Never put test identities or session artifacts in Git. See the [acceptance report](docs/verification.md) for observed results and limitations.

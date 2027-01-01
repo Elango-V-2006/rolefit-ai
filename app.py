@@ -1,4 +1,5 @@
-import os, time, json, logging
+import os, time, json, logging, re
+from pdf_export import pdf
 from io import BytesIO
 from flask import Flask, jsonify, request, render_template, send_file
 from docx import Document
@@ -6,6 +7,7 @@ from analysis_engine import SKILLS, ALIASES, analyze, extract, report, HEAD
 from services import cloud, generate, tasks, URL, PK
 
 app = Flask(__name__)
+app.add_url_rule("/api/v1/pdf", view_func=pdf, methods=["POST"])
 app.config["MAX_CONTENT_LENGTH"] = 4400000
 
 
@@ -50,6 +52,16 @@ def parse():
     f = request.files.get("file")
     if f:
         try:
+            types = {
+                "pdf": "application/pdf",
+                "txt": "text/plain",
+                "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            }
+            ext = f.filename.lower().split(".")[-1]
+            if not re.fullmatch(
+                r"[^/\\\x00-\x1f]+[.](pdf|txt|docx)", f.filename, re.I
+            ) or f.mimetype not in (types[ext], "application/octet-stream"):
+                raise ValueError()
             if f.seek(0, 2) > 4194304:
                 raise ValueError()
             f.seek(0)
@@ -120,17 +132,25 @@ def protected():
     if request.path.endswith("admin"):
         if user.get("app_metadata", {}).get("role") != "admin":
             return jsonify(error="Forbidden"), 403
-        return jsonify(
+        if "account" in d:
+            if (
+                not isinstance(d["account"], str)
+                or not re.fullmatch("[a-f0-9-]{36}", d["account"])
+                or type(d.get("paused")) != bool
+            ):
+                return jsonify(error="Invalid selection"), 400
             cloud(
-                "/rest/v1/rpc/metrics",
+                "/rest/v1/rpc/manage_ai",
                 token,
-                {
-                    "enabled": (
-                        d.get("enabled") if type(d.get("enabled")) == bool else None
-                    )
-                },
+                {"subject": d["account"], "paused": d["paused"]},
             )
+        result = cloud(
+            "/rest/v1/rpc/metrics",
+            token,
+            {"enabled": (d.get("enabled") if type(d.get("enabled")) == bool else None)},
         )
+        result.update(cloud("/rest/v1/rpc/admin_summary", token, {}))
+        return jsonify(result)
     task = d.get("task")
     data = d.get("data")
     if (

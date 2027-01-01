@@ -8,6 +8,126 @@ const $ = (id) => document.getElementById(id),
       .replaceAll("'", "&#39;");
 const { url, key } = document.body.dataset,
   db = url && key && window.supabase ? supabase.createClient(url, key) : null;
+let threads = [],
+  attempts = [],
+  prompts = [],
+  difficulty = "Intermediate",
+  sortBy = "Newest",
+  period = "All time",
+  draftTimer,
+  accounts = [],
+  draftQueue = Promise.resolve();
+function selected() {
+  return messages.filter((m) => m.career_conversations_id === thread);
+}
+function accountFiles(d, i) {
+  return card(
+    d.title,
+    p(
+      new Date(d.created_at).toLocaleDateString() +
+        " · " +
+        (d.object_path ? (d.payload?.size || "—") + " bytes" : "Text"),
+    ) +
+      row(
+        button("doc:" + i, "Open"),
+        d.object_path ? button("download:" + i, "Download") : "",
+        button("erase:" + i, "Delete"),
+      ) +
+      '<label>Replace file<input type="file" data-replace="' +
+      i +
+      '" accept=".pdf,.docx,.txt"></label>',
+  );
+}
+async function uploadPrivate(f) {
+  const ext = f.name.split(".").pop().toLowerCase(),
+    path = user.id + "/" + crypto.randomUUID() + "." + ext;
+  const token = (await db.auth.getSession()).data.session?.access_token;
+  ensure(token, "Please sign in again.");
+  await new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open("POST", url + "/storage/v1/object/resumes/" + path);
+    x.setRequestHeader("apikey", key);
+    x.setRequestHeader("Authorization", "Bearer " + token);
+    x.setRequestHeader(
+      "Content-Type",
+      {
+        pdf: "application/pdf",
+        txt: "text/plain",
+        docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      }[ext],
+    );
+    x.setRequestHeader("Cache-Control", "no-store");
+    x.upload.onprogress = (e) => {
+      if (e.lengthComputable)
+        note("Uploading · " + Math.round((100 * e.loaded) / e.total) + "%");
+    };
+    x.timeout = 60000;
+    x.onload = () =>
+      x.status >= 200 && x.status < 300
+        ? resolve()
+        : reject(Error("Private upload failed. Retry."));
+    x.onerror = x.ontimeout = () =>
+      reject(Error("Network error. Check connection and retry."));
+    x.send(f);
+  });
+  return path;
+}
+async function removeFile(path) {
+  if (!path) return;
+  ensure(
+    path.startsWith(user.id + "/") && !path.includes(".."),
+    "Invalid path",
+  );
+  await checked(db.storage.from("resumes").remove([path]));
+}
+async function replaceDoc(d, f) {
+  if (
+    !f ||
+    !confirm("Replace this source file? Previous report snapshots will remain.")
+  )
+    return;
+  const form = new FormData();
+  form.set("file", f);
+  const parsed = await api("analyze", form);
+  const path = await uploadPrivate(f);
+  try {
+    await checked(
+      db
+        .from("resumes")
+        .update({
+          object_path: path,
+          title: f.name,
+          body: parsed.text,
+          payload: { size: f.size, mime: f.type },
+        })
+        .eq("id", d.id)
+        .select()
+        .single(),
+    );
+  } catch (e) {
+    await removeFile(path);
+    throw e;
+  }
+  await removeFile(d.object_path);
+  await refresh();
+  render();
+  note("Replaced privately.");
+}
+function saveDraft(q, answer) {
+  if (!q?.session) return;
+  q.draft = answer;
+  draftQueue = draftQueue
+    .catch(() => {})
+    .then(() =>
+      checked(
+        db
+          .from("interview_sessions")
+          .update({ payload: { qid: q.id, draft: answer } })
+          .eq("id", q.session),
+      ),
+    );
+  return draftQueue;
+}
 let user,
   route,
   report,
@@ -138,12 +258,27 @@ async function refresh() {
       "resume_versions",
       "career_messages",
       "interview_answers",
+      "career_conversations",
+      "interview_sessions",
+      "interview_questions",
     ].map((t) =>
       checked(db.from(t).select("*").order("created_at", { ascending: false })),
     ),
   );
-  if (user?.id === id)
-    [docs, historyRows, jobs, versions, messages, sessions] = data;
+  if (user?.id === id) {
+    [
+      docs,
+      historyRows,
+      jobs,
+      versions,
+      messages,
+      sessions,
+      threads,
+      attempts,
+      prompts,
+    ] = data;
+    if (thread === undefined) thread = threads[0]?.id || null;
+  }
 }
 async function api(path, data) {
   const headers = {};
@@ -156,8 +291,10 @@ async function api(path, data) {
     headers,
     body: data instanceof FormData ? data : JSON.stringify(data),
   });
-  if (path === "export" && r.ok) return r.blob();
-  const out = await r.json();
+  if (["export", "pdf"].includes(path) && r.ok) return r.blob();
+  const out = await r
+    .json()
+    .catch(() => ({ error: "Service temporarily unavailable." }));
   ensure(r.ok, out.error || "Request failed");
   return out;
 }
@@ -184,17 +321,19 @@ async function saveResume(body, title, original = false) {
   ensure(user, "Sign in to save privately.");
   ensure(body.trim(), "Add resume content first.");
   let path = null;
-  if (original && file) {
-    path =
-      user.id +
-      "/" +
-      crypto.randomUUID() +
-      "." +
-      file.name.split(".").pop().toLowerCase();
-    await checked(db.storage.from("resumes").upload(path, file));
+  if (original && file) path = await uploadPrivate(file);
+  try {
+    const doc = await add("resumes", {
+      body,
+      title,
+      object_path: path,
+      payload: path ? { size: file.size, mime: file.type } : {},
+    });
+    rid = doc.id;
+  } catch (e) {
+    if (path) await removeFile(path);
+    throw e;
   }
-  const doc = await add("resumes", { body, title, object_path: path });
-  rid = doc.id;
   return rid;
 }
 async function persist() {
@@ -247,29 +386,105 @@ async function ai(task, q) {
           job: job.slice(0, 8000),
           recent:
             task === "chat"
-              ? messages.slice(0, 3).map((m) => m.body.slice(0, 700))
+              ? selected()
+                  .slice(0, 3)
+                  .map((m) => m.body.slice(0, 700))
               : [],
         });
   return (await api("ai", { task, data: context + "\n" + q.slice(0, 8500) }))
     .answer;
 }
 function dashboard() {
-  const matches = historyRows
+  const recent = (x) =>
+    period === "All time" ||
+    Date.now() - Date.parse(x.created_at) < parseInt(period) * 86400000;
+  const appRows = jobs.filter(recent),
+    rows = historyRows.filter(recent),
+    results = sessions.filter(recent),
+    uploaded = docs.filter((x) => x.object_path && recent(x));
+  const upcoming = appRows
+    .filter(
+      (j) => j.status === statuses[3] && Date.parse(j.interview) > Date.now(),
+    )
+    .sort((a, b) => Date.parse(a.interview) - Date.parse(b.interview));
+  const activities = [
+    ...appRows.map((j) => [j.updated_at, j.company + " · " + j.status]),
+    ...rows.map((a) => [a.created_at, "Analysis · " + a.score + "%"]),
+    ...results.map((a) => [a.created_at, "Interview completed"]),
+  ].sort((a, b) => Date.parse(b[0]) - Date.parse(a[0]));
+  return (
+    row(
+      select("period", ["All time", "7 days", "30 days", "90 days"], period),
+      button("refresh", "Refresh"),
+    ) +
+    summary(rows, appRows, uploaded, results) +
+    "<section>" +
+    card(
+      "Application stages",
+      statuses
+        .map(
+          (s, i) =>
+            button(
+              "pipeline:" + i,
+              s + " · " + appRows.filter((j) => j.status === s).length,
+            ) +
+            bar(
+              (appRows.filter((j) => j.status === s).length * 100) /
+                (appRows.length || 1),
+            ),
+        )
+        .join(""),
+    ) +
+    card(
+      "Upcoming interviews",
+      upcoming
+        .map((j) =>
+          p(j.company + " · " + new Date(j.interview).toLocaleString()),
+        )
+        .join("") || p("No upcoming interviews."),
+    ) +
+    card(
+      "Interview performance",
+      results
+        .map(
+          (a) =>
+            p(a.payload.question) +
+            p(score(a.payload.score)) +
+            bar(a.payload.score || 0),
+        )
+        .join("") || link("Interview", "Practice now"),
+    ) +
+    card(
+      "Recent activity",
+      activities
+        .slice(0, 8)
+        .map(([date, t]) => p(new Date(date).toLocaleDateString() + " · " + t))
+        .join("") || p("No activity in this period."),
+    ) +
+    "</section>" +
+    card(
+      "Document library · all dates",
+      docs.map(accountFiles).join("") || link("Upload", "Upload your resume"),
+    )
+  );
+}
+function summary(rows, appRows, uploaded, results) {
+  const matches = rows
     .map((x) => x.payload.match)
     .filter((v) => typeof v === "number");
   const stats = {
-    Resumes: docs.length,
-    Analyses: historyRows.length,
-    "Average quality": historyRows.length
-      ? score(
-          Math.round(
-            historyRows.reduce((n, x) => n + x.score, 0) / historyRows.length,
-          ),
-        )
+    Uploads: uploaded.length,
+    Applications: appRows.length,
+    Offers: appRows.filter((j) => j.status === statuses[5]).length,
+    "Mock interviews": results.length,
+    Analyses: rows.length,
+    "Average quality": rows.length
+      ? score(Math.round(rows.reduce((n, x) => n + x.score, 0) / rows.length))
       : "—",
     "Best match": matches.length ? score(Math.max(...matches)) : "—",
-    Submitted: jobs.filter((j) => j.status !== "Interested").length,
-    "Interviews scheduled": jobs.filter((j) => j.status === statuses[3]).length,
+    Submitted: appRows.filter((j) => j.status !== "Interested").length,
+    "Interviews scheduled": appRows.filter((j) => j.status === statuses[3])
+      .length,
   };
   return (
     "<section>" +
@@ -279,11 +494,11 @@ function dashboard() {
     "</section>" +
     card(
       "Recent analyses · quality over time",
-      historyRows
+      rows
         .map(
           (a, i) =>
             button(
-              "open:" + i,
+              "open:" + historyRows.indexOf(a),
               new Date(a.created_at).toLocaleDateString() +
                 " · " +
                 (a.payload.role || "Resume") +
@@ -295,15 +510,8 @@ function dashboard() {
     ) +
     card(
       "Latest skills",
-      p(historyRows[0]?.payload.skills?.join(", ") || "No saved evidence yet") +
-        p(
-          "To review · " + (historyRows[0]?.payload.missing?.join(", ") || "—"),
-        ),
-    ) +
-    card(
-      "Saved documents",
-      docs.map((d, i) => button("doc:" + i, d.title)).join("") ||
-        p("Your private documents will appear here."),
+      p(rows[0]?.payload.skills?.join(", ") || "No saved evidence yet") +
+        p("To review · " + (rows[0]?.payload.missing?.join(", ") || "—")),
     )
   );
 }
@@ -396,7 +604,8 @@ function builder() {
     field("version", "Version name", "Resume " + (versions.length + 1)) +
     row(
       button("version", "Save version"),
-      button("print", "Print / PDF"),
+      button("pdf", "Download PDF", true),
+      button("print", "Print"),
       button("word", "DOCX"),
       button("use", "Analyze draft"),
     ) +
@@ -410,8 +619,17 @@ function builder() {
 }
 function listed() {
   return (
-    jobs
-      .map((j, i) =>
+    [...jobs]
+      .sort((a, b) =>
+        sortBy === "Company"
+          ? a.company.localeCompare(b.company)
+          : sortBy === "Interview date"
+            ? (a.interview || "z").localeCompare(b.interview || "z")
+            : sortBy === "Application date"
+              ? (b.applied || "").localeCompare(a.applied || "")
+              : b.created_at.localeCompare(a.created_at),
+      )
+      .map((j) =>
         (filter && filter !== j.status) ||
         !(j.company + " " + j.title)
           .toLowerCase()
@@ -421,10 +639,16 @@ function listed() {
               j.company + " · " + j.title,
               p(j.status + " · " + (j.applied || "Undated")) +
                 p(j.notes) +
+                p(j.payload?.url) +
+                p(j.payload?.versionName) +
+                p(j.interview ? new Date(j.interview).toLocaleString() : "") +
+                "<details><summary>Status history</summary>" +
+                (j.payload?.history || []).map((x) => p(x)).join("") +
+                "</details>" +
                 row(
-                  button("edit:" + i, "Edit"),
-                  button("remove:" + i, "Delete"),
-                  button("compare:" + i, "Compare"),
+                  button("edit:" + jobs.indexOf(j), "Edit"),
+                  button("remove:" + jobs.indexOf(j), "Delete"),
+                  button("compare:" + jobs.indexOf(j), "Compare"),
                 ),
             ),
       )
@@ -436,7 +660,22 @@ function tracker() {
     '<section><div class="stack">' +
     card(
       "Application details",
-      field("co", "Company", editor.company) +
+      field("jobUrl", "Job URL", editor.payload?.url, "url") +
+        '<label>Resume version<select id="versionUsed"><option value="">None</option>' +
+        versions
+          .map(
+            (x) =>
+              '<option value="' +
+              esc(x.id) +
+              '" ' +
+              (editor.payload?.version === x.id ? "selected" : "") +
+              ">" +
+              esc(x.title) +
+              "</option>",
+          )
+          .join("") +
+        "</select></label>" +
+        field("co", "Company", editor.company) +
         field("titleField", "Role", editor.title) +
         select("status", statuses, editor.status) +
         field("description", "Job description", editor.description, "area") +
@@ -478,6 +717,11 @@ function tracker() {
         .join(""),
     ) +
     field("search", "Search companies or roles", search) +
+    select(
+      "sort",
+      ["Newest", "Company", "Application date", "Interview date"],
+      sortBy,
+    ) +
     select("filter", ["All", ...statuses], filter) +
     '<div id="listed" class="stack">' +
     listed() +
@@ -501,6 +745,9 @@ function content() {
       ({ Forgot: "Send recovery email", Reset: "Change password" }[route] ||
         route) +
       "</button>" +
+      (route === "Sign-up" || route === "Login"
+        ? button("resend", "Resend verification email")
+        : "") +
       row(link("Login"), link("Sign-up"), link("Forgot", "Forgot password?")) +
       "</form>"
     );
@@ -646,7 +893,13 @@ function content() {
       return (
         card(
           "Mock interview",
-          p(role + " " + company) +
+          field("target", "Target role", role) +
+            field("targetJob", "Optional job description", job, "area") +
+            select(
+              "difficulty",
+              ["Beginner", "Intermediate", "Advanced", "Expert"],
+              difficulty,
+            ) +
             select(
               "category",
               [
@@ -663,7 +916,15 @@ function content() {
             button("ask", "Generate question", true) +
             (question
               ? p(question.question) +
-                field("answer", "Your answer", "", "area") +
+                field(
+                  "answer",
+                  "Your answer · autosaved",
+                  question.draft || "",
+                  "area",
+                ) +
+                (window.SpeechRecognition || window.webkitSpeechRecognition
+                  ? button("voice", "Dictate answer")
+                  : "") +
                 button("feedback", "Evaluate answer")
               : "") +
             (report
@@ -674,28 +935,52 @@ function content() {
         ) +
         card(
           "Interview history",
-          sessions
-            .map(
-              (s) =>
-                p(s.payload.question) + p(s.answer) + p(s.payload.feedback),
-            )
-            .join("") || p("No completed answers yet."),
+          attempts
+            .map((a, i) => {
+              const result = sessions.find(
+                  (x) => x.interview_sessions_id === a.id,
+                ),
+                q = prompts.find((x) => x.id === a.payload.qid);
+              return row(
+                !result && q
+                  ? button("continue:" + i, "Resume · " + q.question)
+                  : p(result?.payload.question || "Unfinished"),
+                button("dropSession:" + i, "Delete session"),
+              );
+            })
+            .join("") +
+            sessions
+              .map(
+                (s) =>
+                  p(s.payload.question) + p(s.answer) + p(s.payload.feedback),
+              )
+              .join("") || p("No completed answers yet."),
         )
       );
     case "Assistant":
       return card(
         "Career conversation",
         p(
-          "Ask about your current resume, job or next project. Recent replies are included for context.",
+          "Ask about your current resume, job or next project. Recent replies in this thread are included.",
         ) +
           consent +
-          messages
+          row(
+            button("fresh", "New conversation"),
+            thread ? button("dropThread", "Delete conversation") : "",
+          ) +
+          threads
+            .map((t, i) =>
+              button("thread:" + i, (thread === t.id ? "● " : "") + t.title),
+            )
+            .join("") +
+          selected()
             .slice()
             .reverse()
             .map((m) => p(m.body))
             .join("") +
           field("prompt", "Your question", "", "area") +
-          button("send", "Send", true),
+          button("send", "Send", true) +
+          '<div id="retry"></div>',
       );
     case "Profile":
       return card(
@@ -719,7 +1004,7 @@ function content() {
             button("stats", "Load statistics") +
               button("on", "Enable AI") +
               button("off", "Pause AI") +
-              '<p id="stats"></p>',
+              '<div id="users"></div><p id="stats"></p>',
           )
         : p("Administrator access required.");
     default:
@@ -769,6 +1054,66 @@ async function act(code) {
     i = Number(index),
     v = (id) => $(id).value.trim();
   switch (op) {
+    case "refresh":
+      await refresh();
+      render();
+      break;
+    case "pipeline":
+      filter = statuses[i];
+      search = "";
+      go("Tracker");
+      break;
+    case "resend":
+      ensure(v("email"), "Enter an email first.");
+      await checked(
+        db.auth.resend({
+          type: "signup",
+          email: v("email"),
+          options: { emailRedirectTo: location.origin },
+        }),
+      );
+      note("Check your email.");
+      break;
+    case "download": {
+      const d = docs[i];
+      const { signedUrl } = await checked(
+        db.storage
+          .from("resumes")
+          .createSignedUrl(d.object_path, 60, { download: d.title }),
+      );
+      const a = document.createElement("a");
+      const link = new URL(signedUrl);
+      link.searchParams.set("request", crypto.randomUUID());
+      const response = await fetch(link, {
+        cache: "no-store",
+        referrerPolicy: "no-referrer",
+      });
+      ensure(response.ok, "File no longer available. Refresh the dashboard.");
+      a.href = URL.createObjectURL(await response.blob());
+      a.download = d.title.replace(/[\\/]/g, "_");
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+      break;
+    }
+    case "erase": {
+      const d = docs[i];
+      if (
+        !confirm(
+          "Delete this document, its versions, reports and interviews permanently?",
+        )
+      )
+        return;
+      await removeFile(d.object_path);
+      await checked(db.from("resumes").delete().eq("id", d.id));
+      if (rid === d.id) {
+        rid = null;
+        question = null;
+        file = null;
+      }
+      await refresh();
+      render();
+      break;
+    }
     case "clear":
       text = job = company = role = "";
       report = file = rid = question = null;
@@ -880,14 +1225,25 @@ async function act(code) {
     case "print":
       window.print();
       break;
+    case "pdf":
     case "word": {
       let b = await api(
-          "export",
-          Object.fromEntries(order.map((k) => [k, parts[k] || ""])),
+          op === "pdf" ? "pdf" : "export",
+          op === "pdf"
+            ? {
+                theme,
+                sections: Object.fromEntries(
+                  order.map((k) => [k, parts[k] || ""]),
+                ),
+              }
+            : Object.fromEntries(order.map((k) => [k, parts[k] || ""])),
         ),
         a = document.createElement("a");
       a.href = URL.createObjectURL(b);
-      a.download = "Resume.docx";
+      a.download =
+        op === "pdf"
+          ? (v("version").replace(/[^a-z0-9_-]+/gi, "_") || "Resume") + ".pdf"
+          : "Resume.docx";
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 30000);
       break;
@@ -921,10 +1277,25 @@ async function act(code) {
       render();
       break;
     case "storeJob":
+      ensure(
+        !v("jobUrl") || /^https?:[/][/]/i.test(v("jobUrl")),
+        "Enter an HTTP or HTTPS URL.",
+      );
       ensure(v("co") && v("titleField"), "Enter company and role.");
       await checked(
         db.from("job_applications").upsert({
           id: editor.id,
+          payload: {
+            url: v("jobUrl"),
+            version: v("versionUsed"),
+            versionName: versions.find((x) => x.id === v("versionUsed"))?.title,
+            history: [
+              ...(editor.payload?.history || []),
+              ...(editor.status !== v("status")
+                ? [new Date().toISOString() + " · " + v("status")]
+                : []),
+            ],
+          },
           company: v("co"),
           title: v("titleField"),
           description: v("description"),
@@ -942,45 +1313,129 @@ async function act(code) {
     case "ask": {
       ensure(text, "Analyze a resume first.");
       category = v("category");
-      const q = await ai("question", category);
+      role = v("target");
+      job = v("targetJob");
+      difficulty = v("difficulty");
+      ensure(role, "Enter a target role.");
+      const q = await ai("question", category + " · " + difficulty);
       if (!rid) await saveResume(text, "Interview resume");
       question = await add("interview_questions", {
         resumes_id: rid,
         question: q,
-        payload: { category },
+        payload: { category, role, job, difficulty },
       });
+      question.session = (
+        await add("interview_sessions", {
+          resumes_id: rid,
+          payload: { qid: question.id },
+        })
+      ).id;
+      await refresh();
+      render();
+      break;
+    }
+    case "voice": {
+      const mic = new (
+        window.SpeechRecognition || window.webkitSpeechRecognition
+      )();
+      mic.onresult = (e) => {
+        if ($("answer")) {
+          $("answer").value += " " + e.results[0][0].transcript;
+          $("answer").dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      };
+      mic.onerror = () => note("Dictation unavailable. Type your answer.");
+      mic.start();
+      break;
+    }
+    case "continue": {
+      const a = attempts[i],
+        q = prompts.find((x) => x.id === a.payload.qid);
+      const d = docs.find((x) => x.id === q.resumes_id);
+      file = null;
+      text = d.body;
+      job = q.payload.job;
+      role = q.payload.role;
+      category = q.payload.category;
+      difficulty = q.payload.difficulty;
+      await analyze("Interview");
+      rid = d.id;
+      question = { ...q, session: a.id, draft: a.payload.draft };
+      render();
+      break;
+    }
+    case "dropSession": {
+      const a = attempts[i];
+      if (!confirm("Delete the session and its answers?")) return;
+      const q =
+        a.payload.qid ||
+        sessions.find((x) => x.interview_sessions_id === a.id)
+          ?.interview_questions_id;
+      await checked(db.from("interview_sessions").delete().eq("id", a.id));
+      if (q) await checked(db.from("interview_questions").delete().eq("id", q));
+      if (question?.session === a.id) question = null;
+      await refresh();
       render();
       break;
     }
     case "feedback": {
       const answer = v("answer");
       ensure(answer, "Enter your answer.");
+      clearTimeout(draftTimer);
+      await saveDraft(question, answer);
       const feedback = await ai(
         "feedback",
         question.question + "\nAnswer: " + answer,
       );
-      const s = await add("interview_sessions", {
-        resumes_id: question.resumes_id,
-      });
+      const s = { id: question.session };
       await add("interview_answers", {
         interview_sessions_id: s.id,
         interview_questions_id: question.id,
         answer,
-        payload: { question: question.question, feedback },
+        payload: {
+          question: question.question,
+          feedback,
+          score: Number(feedback.match(/Score:\s*(\d+)\s*\/100/i)?.[1]),
+        },
       });
       question = null;
       await refresh();
       render();
       break;
     }
+    case "fresh":
+      thread = null;
+      render();
+      break;
+    case "thread":
+      thread = threads[i].id;
+      render();
+      break;
+    case "dropThread":
+      if (confirm("Delete this conversation?")) {
+        await checked(
+          db.from("career_conversations").delete().eq("id", thread),
+        );
+        thread = null;
+        await refresh();
+        render();
+      }
+      break;
     case "send": {
       let q = v("prompt");
       ensure(q, "Enter a question.");
-      const answer = await ai("chat", q);
+      const active = thread;
+      let answer;
+      try {
+        answer = await ai("chat", q);
+      } catch (err) {
+        if ($("retry")) $("retry").innerHTML = button("send", "Retry");
+        throw err;
+      }
+      ensure(thread === active, "Conversation changed. Please resend.");
       thread =
         thread ||
-        messages[0]?.career_conversations_id ||
-        (await add("career_conversations", { title: "Career coaching" })).id;
+        (await add("career_conversations", { title: q.slice(0, 55) })).id;
       await add("career_messages", {
         career_conversations_id: thread,
         body: "You · " + q + "\n\nGemini · " + answer,
@@ -1001,21 +1456,35 @@ async function act(code) {
       );
       note("Profile saved");
       break;
+    case "manage":
     case "stats":
     case "on":
-    case "off":
+    case "off": {
+      const payload =
+        op === "manage"
+          ? { account: accounts[i].id, paused: !accounts[i].paused }
+          : op === "stats"
+            ? {}
+            : { enabled: op === "on" };
+      if (op !== "stats" && !confirm("Change AI access?")) return;
+      const data = await api("admin", payload);
+      accounts = data.accounts || [];
+      delete data.accounts;
+      $("users").innerHTML = accounts
+        .map((u, i) =>
+          button(
+            "manage:" + i,
+            (u.paused ? "Restore AI · " : "Pause AI · ") + u.id,
+          ),
+        )
+        .join("");
       $("stats").textContent = JSON.stringify(
-        {
-          ...(await api(
-            "admin",
-            op === "stats" ? {} : { enabled: op === "on" },
-          )),
-          ...(await (await fetch("/api/v1/health")).json()),
-        },
+        { ...data, ...(await (await fetch("/api/v1/health")).json()) },
         null,
         2,
       );
       break;
+    }
     case "delete":
       if (
         prompt(
@@ -1100,6 +1569,27 @@ document.oninput = (e) => {
     filter = $("filter").value === "All" ? "" : $("filter").value;
     $("listed").innerHTML = listed();
   }
+  if (e.target.dataset.replace != null)
+    replaceDoc(docs[+e.target.dataset.replace], e.target.files[0]).catch(
+      (err) => note(err.message),
+    );
+  if (id === "sort") {
+    sortBy = value;
+    $("listed").innerHTML = listed();
+  }
+  if (id === "period") {
+    period = value;
+    render();
+  }
+  if (id === "answer") {
+    clearTimeout(draftTimer);
+    let q = question;
+    q.draft = value;
+    draftTimer = setTimeout(
+      () => saveDraft(q, value)?.catch(() => note("Draft not saved.")),
+      450,
+    );
+  }
   if (id === "file") file = e.target.files[0];
   if (id === "resume") {
     file = null;
@@ -1109,13 +1599,16 @@ document.oninput = (e) => {
 document.onclick = async (e) => {
   const b = e.target.closest("[data-act]");
   if (!b) return;
+  const old = b.textContent;
   b.disabled = true;
+  b.textContent = "Working…";
   try {
     await act(b.dataset.act);
   } catch (err) {
     note(err.message);
   } finally {
     b.disabled = false;
+    b.textContent = old;
   }
 };
 document.onsubmit = async (e) => {
@@ -1124,7 +1617,10 @@ document.onsubmit = async (e) => {
     ensure(db, "Account service unavailable. Check your connection.");
     let email = $("email")?.value.trim(),
       password = $("password")?.value;
-    ensure(!password || password.length >= 8, "Use at least eight characters.");
+    ensure(
+      route === "Forgot" || password?.length >= 8,
+      "Use at least eight characters.",
+    );
     if (route === "Forgot") {
       await checked(
         db.auth.resetPasswordForEmail(email, { redirectTo: location.origin }),
@@ -1145,7 +1641,8 @@ document.onsubmit = async (e) => {
       return;
     }
     if (route === "Login")
-      await checked(db.auth.signInWithPassword({ email, password }));
+      user = (await checked(db.auth.signInWithPassword({ email, password })))
+        .user;
     await refresh();
     go("Dashboard");
   } catch (err) {
@@ -1169,11 +1666,13 @@ db?.auth.onAuthStateChange((event, session) => {
       link("Dashboard"),
       button("logout", "Sign out"),
     );
+  if (event === "SIGNED_OUT") {
+    location.replace("/");
+    return;
+  }
   if (event === "PASSWORD_RECOVERY") go("Reset");
-  if (
-    event === "INITIAL_SESSION" ||
-    (event === "SIGNED_IN" && route === "Login")
-  )
+  if (event === "SIGNED_IN" && route === "Home") go("Dashboard");
+  if (event === "INITIAL_SESSION")
     setTimeout(async () => {
       try {
         await refresh();
