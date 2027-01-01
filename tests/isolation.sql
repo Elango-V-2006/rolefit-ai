@@ -27,11 +27,24 @@ update auth.users set raw_app_meta_data='{"role":"admin"}' where id=current_sett
 set local role authenticated;
 do $$begin
  if public.admin_summary()->'accounts' is null then raise exception 'admin failed';end if;
+ if public.admin_window(current_date,current_date)->'daily' is null then raise exception 'admin dates failed';end if;
  perform public.manage_ai(current_setting('test.owner')::uuid,true);
 end$$;
 reset role;
 do $$begin
  if not exists(select from public.admin_audit_logs where user_id=current_setting('test.other')::uuid) then raise exception 'missing audit'; end if;
 end$$;
+update auth.users set raw_app_meta_data='{}' where id=current_setting('test.other')::uuid;
+set local role authenticated;
+select set_config('request.jwt.claims','{"app_metadata":{"role":"admin"}}',true);
+do $$begin
+ begin perform public.metrics();raise exception 'stale admin';exception when others then if sqlerrm<>'Forbidden' then raise;end if;end;
+ begin perform public.admin_window(current_date,current_date);raise exception 'admin range allowed';exception when others then if sqlerrm<>'Forbidden' then raise;end if;end;
+ update public.job_applications set title='Blocked' where user_id=current_setting('test.owner')::uuid;
+ if found then raise exception 'cross update';end if;
+ delete from public.job_applications where user_id=current_setting('test.owner')::uuid;
+ if found then raise exception 'cross delete';end if;
+end$$;
+reset role;
 select 'isolation and quota assertions passed' as verified;
 rollback;

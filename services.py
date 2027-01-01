@@ -1,6 +1,6 @@
 import os, json, time, re
 from urllib.request import Request, urlopen
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from functools import lru_cache
 
 URL = os.getenv("NEXT_PUBLIC_SUPABASE_URL", "")
@@ -55,8 +55,8 @@ def generate(task, data):
     }
     models = [
         os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
-        "gemini-3-flash-preview",
         "gemini-2.5-flash-lite",
+        "gemini-3-flash-preview",
     ]
     for i, model in enumerate(models):
         req = Request(
@@ -66,8 +66,9 @@ def generate(task, data):
             json.dumps(body).encode(),
             {"Content-Type": "application/json", "x-goog-api-key": key},
         )
+        obj = {}
         try:
-            with urlopen(req, timeout=15) as r:
+            with urlopen(req, timeout=22 if i == 0 else 12) as r:
                 obj = json.load(r)
             answer = json.loads(obj["candidates"][0]["content"]["parts"][0]["text"])[
                 "answer"
@@ -85,5 +86,27 @@ def generate(task, data):
         except HTTPError as e:
             if e.code not in [404, 429, 500, 502, 503, 504] or i == 2:
                 raise RuntimeError("Gemini returned HTTP " + str(e.code))
+            time.sleep(0.5)
+        except (TimeoutError, URLError, ConnectionError):
+            if i == len(models) - 1:
+                raise RuntimeError(
+                    "Gemini did not respond. Please retry shortly."
+                ) from None
+            time.sleep(0.5)
+        except (ValueError, KeyError, TypeError, IndexError):
+            if (
+                i == len(models) - 1
+                or not isinstance(obj, dict)
+                or obj.get("promptFeedback", {}).get("blockReason")
+            ):
+                raise RuntimeError(
+                    "Gemini could not return a valid response. Review your input."
+                ) from None
+            if any(
+                c.get("finishReason") not in (None, "STOP", "MAX_TOKENS")
+                for c in obj.get("candidates", [])
+                if isinstance(c, dict)
+            ):
+                raise RuntimeError("Gemini declined this request.") from None
             time.sleep(0.5)
     raise RuntimeError("Gemini unavailable")

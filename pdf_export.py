@@ -1,10 +1,18 @@
 from io import BytesIO
-from xml.sax.saxutils import escape
-from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import ParagraphStyle
-from reportlab.platypus import SimpleDocTemplate, Paragraph
+from pathlib import Path
+from fpdf import FPDF
+from fpdf.enums import XPos, YPos
 from flask import request, send_file, jsonify
 from analysis_engine import HEAD
+
+FONTS = Path(__file__).parent / "fonts"
+
+
+class Resume(FPDF):
+    def footer(self):
+        self.set_y(-37)
+        self.set_font("Helvetica", size=9)
+        self.cell(0, 12, f"Page {self.page_no()}", align="R")
 
 
 def pdf():
@@ -18,52 +26,47 @@ def pdf():
         or not 1 <= sum(len(v.strip()) for v in sections.values()) <= 50000
     ):
         return jsonify(error="Enter 1–50,000 characters."), 400
-    buf = BytesIO()
-    doc = SimpleDocTemplate(
-        buf,
-        pagesize=A4,
-        leftMargin=48,
-        rightMargin=48,
-        topMargin=45,
-        bottomMargin=54,
-        title="Resume",
-    )
+    doc = Resume(unit="pt", format="A4")
+    doc.set_margins(48, 45, 48)
+    doc.set_auto_page_break(True, 54)
+    doc.add_font("Text", fname=FONTS / "Text.ttf")
+    doc.add_font("Tamil", fname=FONTS / "Tamil.ttf")
+    doc.set_fallback_fonts(["Tamil"])
+    allowed = set(doc.fonts["text"].cmap) | set(doc.fonts["tamil"].cmap)
+    if any(
+        ord(c) not in allowed and c not in "\t\n\r"
+        for v in sections.values()
+        for c in v
+    ):
+        return (
+            jsonify(
+                error="Unsupported character. Use Tamil, Latin, Greek or Cyrillic text and standard punctuation."
+            ),
+            400,
+        )
+    doc.add_page()
     theme = data.get("theme")
-    font = "Times-Roman" if theme == "classic" else "Helvetica"
     size = 10 if theme == "compact" else 11
-    accent = "#16223b" if theme == "classic" else "#13567a"
-    normal = ParagraphStyle(
-        "content",
-        fontName=font,
-        fontSize=size,
-        leading=size + 4,
-        spaceAfter=4,
-        textColor="#19283a",
-    )
-    heading = ParagraphStyle(
-        "title",
-        fontName="Times-Bold" if theme == "classic" else "Helvetica-Bold",
-        fontSize=14,
-        leading=18,
-        textColor=accent,
-        spaceBefore=10,
-        spaceAfter=5,
-        keepWithNext=True,
-    )
-    story = []
     for k, v in sections.items():
         if not v.strip():
             continue
         if k != "Personal":
-            story.append(Paragraph(k.upper(), heading))
-        for line in v.splitlines():
+            if doc.will_page_break(52):
+                doc.add_page()
+            doc.ln(8)
+            doc.set_font("Times" if theme == "classic" else "Helvetica", "B", 14)
+            doc.set_text_color(*((22, 34, 59) if theme == "classic" else (19, 86, 122)))
+            doc.cell(0, 22, k.upper(), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        doc.set_text_color(25, 40, 58)
+        doc.set_font("Text", size=size)
+        for line in v.expandtabs(4).splitlines():
             if line.strip():
-                story.append(Paragraph(escape(line.strip()), normal))
-
-    def footer(canvas, doc):
-        canvas.setFont("Helvetica", 9)
-        canvas.drawRightString(A4[0] - 48, 28, "Page " + str(doc.page))
-
-    doc.build(story, onFirstPage=footer, onLaterPages=footer)
-    buf.seek(0)
-    return send_file(buf, as_attachment=True, download_name="Resume.pdf")
+                doc.set_text_shaping(not line.isascii())
+                doc.multi_cell(
+                    0, size + 6, line.strip(), new_x=XPos.LMARGIN, new_y=YPos.NEXT
+                )
+                doc.set_text_shaping(False)
+                doc.ln(2)
+    return send_file(
+        BytesIO(doc.output()), as_attachment=True, download_name="Resume.pdf"
+    )

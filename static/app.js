@@ -101,6 +101,7 @@ async function replaceDoc(d, f) {
           payload: { size: f.size, mime: f.type },
         })
         .eq("id", d.id)
+        .eq("deleting", false)
         .select()
         .single(),
     );
@@ -241,6 +242,13 @@ function ensure(ok, msg) {
 }
 async function checked(q) {
   const { data, error } = await q;
+  if (error?.status === 429) {
+    if (error.code === "over_email_send_rate_limit")
+      throw Error(
+        "Email provider limit reached. Wait up to one hour before trying again.",
+      );
+    throw Error("Too many requests. Please wait before retrying.");
+  }
   if (error) throw Error(error.message);
   return data;
 }
@@ -261,9 +269,7 @@ async function refresh() {
       "career_conversations",
       "interview_sessions",
       "interview_questions",
-    ].map((t) =>
-      checked(db.from(t).select("*").order("created_at", { ascending: false })),
-    ),
+    ].map(allRows),
   );
   if (user?.id === id) {
     [
@@ -277,6 +283,21 @@ async function refresh() {
       attempts,
       prompts,
     ] = data;
+    pending = docs.filter((d) => d.deleting);
+    if (pending.length) {
+      const hidden = new Set(pending.map((d) => d.id));
+      const hiddenAttempts = new Set(
+        attempts.filter((a) => hidden.has(a.resumes_id)).map((a) => a.id),
+      );
+      docs = docs.filter((d) => !d.deleting);
+      historyRows = historyRows.filter((a) => !hidden.has(a.resumes_id));
+      versions = versions.filter((a) => !hidden.has(a.resumes_id));
+      attempts = attempts.filter((a) => !hidden.has(a.resumes_id));
+      sessions = sessions.filter(
+        (a) => !hiddenAttempts.has(a.interview_sessions_id),
+      );
+      prompts = prompts.filter((a) => !hidden.has(a.resumes_id));
+    }
     if (thread === undefined) thread = threads[0]?.id || null;
   }
 }
@@ -291,7 +312,7 @@ async function api(path, data) {
     headers,
     body: data instanceof FormData ? data : JSON.stringify(data),
   });
-  if (["export", "pdf"].includes(path) && r.ok) return r.blob();
+  if (["export", "pdf", "document"].includes(path) && r.ok) return r.blob();
   const out = await r
     .json()
     .catch(() => ({ error: "Service temporarily unavailable." }));
@@ -394,31 +415,155 @@ async function ai(task, q) {
   return (await api("ai", { task, data: context + "\n" + q.slice(0, 8500) }))
     .answer;
 }
+let fromDay = "",
+  toDay = "",
+  dashQuery = "",
+  dashboardReport = {},
+  pending = [];
+function dayKey(date) {
+  const d = new Date(date);
+  return new Date(d.getTime() - d.getTimezoneOffset() * 60000)
+    .toISOString()
+    .slice(0, 10);
+}
+function inRange(stamp, range, start, end, now = new Date()) {
+  const day = dayKey(stamp);
+  if (range === "Custom")
+    return (!start || day >= start) && (!end || day <= end);
+  if (range === "All time") return true;
+  const first = new Date(now);
+  first.setDate(first.getDate() - (parseInt(range) || 1) + 1);
+  return day >= dayKey(first) && day <= dayKey(now);
+}
+function trend(events, monthly) {
+  const counts = new Map();
+  for (const [date] of events) {
+    const d = new Date(date);
+    d.setHours(12, 0, 0, 0);
+    if (!monthly) d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+    const key = dayKey(d).slice(0, monthly ? 7 : 10);
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  const peak = Math.max(1, ...counts.values());
+  return (
+    [...counts]
+      .map(
+        ([k, n]) =>
+          p((monthly ? "" : "Week of ") + k + " · " + n) +
+          bar((n * 100) / peak),
+      )
+      .join("") || p("No recorded activity.")
+  );
+}
+async function allRows(t) {
+  let start = 0,
+    data = [];
+  while (true) {
+    const batch = await checked(
+      db
+        .from(t)
+        .select("*")
+        .order("created_at", { ascending: false })
+        .order("id")
+        .range(start, start + 499),
+    );
+    data.push(...batch);
+    if (batch.length < 500) return data;
+    start += batch.length;
+  }
+}
 function dashboard() {
   const recent = (x) =>
-    period === "All time" ||
-    Date.now() - Date.parse(x.created_at) < parseInt(period) * 86400000;
+    inRange(x.created_at, period, fromDay, toDay) &&
+    (!dashQuery ||
+      JSON.stringify([
+        x.title,
+        x.company,
+        x.status,
+        x.payload?.role,
+        x.payload?.company,
+        x.payload?.question,
+        x.payload?.skills,
+        x.payload?.missing,
+        docs.find((d) => d.id === x.resumes_id)?.title,
+      ])
+        .toLowerCase()
+        .includes(dashQuery.toLowerCase()));
   const appRows = jobs.filter(recent),
     rows = historyRows.filter(recent),
     results = sessions.filter(recent),
-    uploaded = docs.filter((x) => x.object_path && recent(x));
+    resumes = docs.filter(recent),
+    uploaded = resumes.filter((x) => x.object_path);
   const upcoming = appRows
     .filter(
       (j) => j.status === statuses[3] && Date.parse(j.interview) > Date.now(),
     )
     .sort((a, b) => Date.parse(a.interview) - Date.parse(b.interview));
   const activities = [
-    ...appRows.map((j) => [j.updated_at, j.company + " · " + j.status]),
-    ...rows.map((a) => [a.created_at, "Analysis · " + a.score + "%"]),
-    ...results.map((a) => [a.created_at, "Interview completed"]),
+    ...resumes.map((d) => [
+      d.created_at,
+      "Resume · " + d.title,
+      "doc:" + docs.indexOf(d),
+    ]),
+    ...appRows.map((j) => [
+      j.created_at,
+      j.company + " · " + j.status,
+      "jobview:" + jobs.indexOf(j),
+    ]),
+    ...rows.map((a) => [
+      a.created_at,
+      "Analysis · " + a.score + "%",
+      "open:" + historyRows.indexOf(a),
+    ]),
+    ...results.map((a) => [a.created_at, "Interview completed", "practice"]),
   ].sort((a, b) => Date.parse(b[0]) - Date.parse(a[0]));
   return (
     row(
-      select("period", ["All time", "7 days", "30 days", "90 days"], period),
+      select(
+        "period",
+        ["All time", "Today", "7 days", "30 days", "90 days", "Custom"],
+        period,
+      ),
+      period === "Custom"
+        ? row(
+            field("startDay", "From", fromDay, "date"),
+            field("endDay", "Through", toDay, "date"),
+          )
+        : "",
+      field("dashQuery", "Search records", dashQuery, "search"),
+      button("apply", "Apply filters"),
+      button("exportReport", "Export JSON"),
       button("refresh", "Refresh"),
     ) +
-    summary(rows, appRows, uploaded, results) +
+    (pending.length
+      ? card(
+          "Cleanup required",
+          pending
+            .map((d, i) => button("retryDelete:" + i, "Retry deletion"))
+            .join(""),
+        )
+      : "") +
+    summary(rows, appRows, uploaded, results, resumes, activities) +
     "<section>" +
+    card("Weekly activity", trend(activities, false)) +
+    card("Monthly activity", trend(activities, true)) +
+    card(
+      "Job match history",
+      rows
+        .filter((a) => Number.isFinite(a.payload.match))
+        .map(
+          (a) =>
+            button(
+              "matchview:" + historyRows.indexOf(a),
+              dayKey(a.created_at) +
+                " · " +
+                (a.payload.role || "Match") +
+                " · " +
+                score(a.payload.match),
+            ) + bar(a.payload.match),
+        )
+        .join("") || p("Save a job match to see its score."),
+    ) +
     card(
       "Application stages",
       statuses
@@ -458,7 +603,9 @@ function dashboard() {
       "Recent activity",
       activities
         .slice(0, 8)
-        .map(([date, t]) => p(new Date(date).toLocaleDateString() + " · " + t))
+        .map(([date, t, action]) =>
+          button(action, new Date(date).toLocaleDateString() + " · " + t),
+        )
         .join("") || p("No activity in this period."),
     ) +
     "</section>" +
@@ -468,12 +615,20 @@ function dashboard() {
     )
   );
 }
-function summary(rows, appRows, uploaded, results) {
+function summary(rows, appRows, uploaded, results, resumes, activities) {
+  const skills = [...new Set(rows.flatMap((a) => a.payload.skills || []))];
+  const gaps = [...new Set(rows.flatMap((a) => a.payload.missing || []))];
   const matches = rows
     .map((x) => x.payload.match)
     .filter((v) => typeof v === "number");
   const stats = {
+    Resumes: resumes.length,
     Uploads: uploaded.length,
+    "In progress": appRows.filter((x) =>
+      statuses.slice(1, 5).includes(x.status),
+    ).length,
+    "Identified skills": skills.length,
+    "Skills to review": gaps.length,
     Applications: appRows.length,
     Offers: appRows.filter((j) => j.status === statuses[5]).length,
     "Mock interviews": results.length,
@@ -485,6 +640,22 @@ function summary(rows, appRows, uploaded, results) {
     Submitted: appRows.filter((j) => j.status !== "Interested").length,
     "Interviews scheduled": appRows.filter((j) => j.status === statuses[3])
       .length,
+  };
+  dashboardReport = {
+    period,
+    fromDay,
+    toDay,
+    dashQuery,
+    stats,
+    skills,
+    gaps,
+    activity: activities.map(([date, event]) => ({ date, event })),
+    matches: rows.map((a) => ({
+      date: a.created_at,
+      role: a.payload.role,
+      quality: a.score,
+      match: a.payload.match,
+    })),
   };
   return (
     "<section>" +
@@ -509,9 +680,9 @@ function summary(rows, appRows, uploaded, results) {
         .join("") || link("Upload", "Analyze your first resume"),
     ) +
     card(
-      "Latest skills",
-      p(rows[0]?.payload.skills?.join(", ") || "No saved evidence yet") +
-        p("To review · " + (rows[0]?.payload.missing?.join(", ") || "—")),
+      "Skills across selected reports",
+      p(skills.join(", ") || "No saved evidence yet") +
+        p("To review · " + (gaps.join(", ") || "—")),
     )
   );
 }
@@ -980,7 +1151,7 @@ function content() {
             .join("") +
           field("prompt", "Your question", "", "area") +
           button("send", "Send", true) +
-          '<div id="retry"></div>',
+          '<div id="chatRetry"></div>',
       );
     case "Profile":
       return card(
@@ -1001,16 +1172,81 @@ function content() {
       return user.app_metadata.role === "admin"
         ? card(
             "Platform metrics",
-            button("stats", "Load statistics") +
+            p("UTC dates · up to 366 days") +
+              row(
+                field(
+                  "adminStart",
+                  "From",
+                  new Date(Date.now() - 29 * 86400000)
+                    .toISOString()
+                    .slice(0, 10),
+                  "date",
+                ),
+                field(
+                  "adminEnd",
+                  "Through",
+                  new Date().toISOString().slice(0, 10),
+                  "date",
+                ),
+              ) +
+              button("stats", "Load statistics") +
               button("on", "Enable AI") +
               button("off", "Pause AI") +
-              '<div id="users"></div><p id="stats"></p>',
+              '<div id="stats"></div><details><summary>Manage user AI access</summary><div id="users"></div></details>',
           )
         : p("Administrator access required.");
     default:
       return link("Home", "Return home");
   }
 }
+let sendingEmail = false,
+  savingChat = false;
+const retryKey = "resumind.email.until";
+function cooldown() {
+  const remaining = Math.max(
+    0,
+    Math.ceil(
+      (Number(localStorage.getItem(retryKey) || 0) - Date.now()) / 1000,
+    ),
+  );
+  const label = $("retry");
+  if (label) {
+    label.textContent = sendingEmail
+      ? "Sending…"
+      : remaining
+        ? "Next email attempt in " +
+          remaining +
+          "s. Provider limits may last longer."
+        : "";
+    for (const b of document.querySelectorAll(
+      '#auth [data-act="resend"],#auth[data-mail] .primary',
+    ))
+      b.disabled = !!remaining || sendingEmail;
+  }
+  return remaining;
+}
+async function sendOnce(request) {
+  ensure(
+    !sendingEmail && !cooldown(),
+    "Wait for the email timer before retrying.",
+  );
+  sendingEmail = true;
+  cooldown();
+  try {
+    await checked(request());
+    localStorage.setItem(retryKey, Date.now() + 60000);
+  } catch (e) {
+    if (/limit|wait/i.test(e.message))
+      localStorage.setItem(retryKey, Date.now() + 60000);
+    throw e;
+  } finally {
+    sendingEmail = false;
+    cooldown();
+  }
+}
+setInterval(() => {
+  if ($("retry")) cooldown();
+}, 1000);
 function render() {
   route = location.hash.slice(1) || "Home";
   $("hero").hidden = route !== "Home";
@@ -1048,12 +1284,52 @@ function render() {
       "Sign-up": "Create account",
     }[route] || route;
   $("view").innerHTML = content();
+  if ($("auth") && route !== "Reset") {
+    if (route !== "Login") $("auth").dataset.mail = "true";
+    $("auth").insertAdjacentHTML(
+      "beforeend",
+      '<p id="retry" role="status"></p>',
+    );
+    cooldown();
+  }
 }
 async function act(code) {
   const [op, index] = code.split(":"),
     i = Number(index),
     v = (id) => $(id).value.trim();
   switch (op) {
+    case "practice":
+      go("Interview");
+      break;
+    case "jobview":
+      go("Tracker");
+      await act("edit:" + i);
+      break;
+    case "apply": {
+      if (period === "Custom") {
+        ensure(
+          v("startDay") && v("endDay") && v("startDay") <= v("endDay"),
+          "Select a valid start and end date.",
+        );
+        fromDay = v("startDay");
+        toDay = v("endDay");
+      }
+      dashQuery = v("dashQuery");
+      render();
+      break;
+    }
+    case "exportReport": {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(
+        new Blob([JSON.stringify(dashboardReport, null, 2)], {
+          type: "application/json",
+        }),
+      );
+      a.download = "Resumind-" + dayKey(new Date()) + ".json";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+      break;
+    }
     case "refresh":
       await refresh();
       render();
@@ -1065,7 +1341,7 @@ async function act(code) {
       break;
     case "resend":
       ensure(v("email"), "Enter an email first.");
-      await checked(
+      await sendOnce(() =>
         db.auth.resend({
           type: "signup",
           email: v("email"),
@@ -1076,35 +1352,46 @@ async function act(code) {
       break;
     case "download": {
       const d = docs[i];
-      const { signedUrl } = await checked(
-        db.storage
-          .from("resumes")
-          .createSignedUrl(d.object_path, 60, { download: d.title }),
-      );
       const a = document.createElement("a");
-      const link = new URL(signedUrl);
-      link.searchParams.set("request", crypto.randomUUID());
-      const response = await fetch(link, {
-        cache: "no-store",
-        referrerPolicy: "no-referrer",
-      });
-      ensure(response.ok, "File no longer available. Refresh the dashboard.");
-      a.href = URL.createObjectURL(await response.blob());
+      a.href = URL.createObjectURL(await api("document", { id: d.id }));
       a.download = d.title.replace(/[\\/]/g, "_");
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 30000);
       break;
     }
+    case "retryDelete":
     case "erase": {
-      const d = docs[i];
+      const d = op === "erase" ? docs[i] : pending[i];
       if (
         !confirm(
           "Delete this document, its versions, reports and interviews permanently?",
         )
       )
         return;
-      await removeFile(d.object_path);
-      await checked(db.from("resumes").delete().eq("id", d.id));
+      const marked = await checked(
+        db
+          .from("resumes")
+          .update({ deleting: true })
+          .eq("id", d.id)
+          .select()
+          .single(),
+      );
+      try {
+        await removeFile(marked.object_path);
+        await checked(
+          db
+            .from("resumes")
+            .delete()
+            .eq("id", d.id)
+            .eq("deleting", true)
+            .select()
+            .single(),
+        );
+      } catch {
+        await refresh();
+        render();
+        throw Error("Removal pending. Retry deletion on the dashboard.");
+      }
       if (rid === d.id) {
         rid = null;
         question = null;
@@ -1149,15 +1436,16 @@ async function act(code) {
       $("review").textContent = await ai("review", "Review my resume.");
       break;
     case "doc":
+    case "matchview":
     case "open": {
-      let a = op === "open" ? historyRows[i] : null,
+      let a = op !== "doc" ? historyRows[i] : null,
         d = a ? docs.find((x) => x.id === a.resumes_id) : docs[i];
       file = null;
       text = d.body;
       job = a?.payload.job || "";
       company = a?.payload.company || "";
       role = a?.payload.role || "";
-      await analyze("Analysis");
+      await analyze(op === "matchview" ? "Match" : "Analysis");
       rid = d.id;
       break;
     }
@@ -1242,7 +1530,8 @@ async function act(code) {
       a.href = URL.createObjectURL(b);
       a.download =
         op === "pdf"
-          ? (v("version").replace(/[^a-z0-9_-]+/gi, "_") || "Resume") + ".pdf"
+          ? (v("version").replace(/[^\p{L}\p{M}\p{N}_-]+/gu, "_") || "Resume") +
+            ".pdf"
           : "Resume.docx";
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 30000);
@@ -1429,13 +1718,13 @@ async function act(code) {
       try {
         answer = await ai("chat", q);
       } catch (err) {
-        if ($("retry")) $("retry").innerHTML = button("send", "Retry");
+        if ($("chatRetry")) $("chatRetry").innerHTML = button("send", "Retry");
         throw err;
       }
       ensure(thread === active, "Conversation changed. Please resend.");
-      thread =
-        thread ||
-        (await add("career_conversations", { title: q.slice(0, 55) })).id;
+      if (!thread)
+        thread = (await add("career_conversations", { title: q.slice(0, 55) }))
+          .id;
       await add("career_messages", {
         career_conversations_id: thread,
         body: "You · " + q + "\n\nGemini · " + answer,
@@ -1467,7 +1756,12 @@ async function act(code) {
             ? {}
             : { enabled: op === "on" };
       if (op !== "stats" && !confirm("Change AI access?")) return;
-      const data = await api("admin", payload);
+      const data = await api("admin", {
+        ...payload,
+        start: v("adminStart"),
+        end: v("adminEnd"),
+      });
+      if (route !== "Admin") return;
       accounts = data.accounts || [];
       delete data.accounts;
       $("users").innerHTML = accounts
@@ -1478,11 +1772,43 @@ async function act(code) {
           ),
         )
         .join("");
-      $("stats").textContent = JSON.stringify(
-        { ...data, ...(await (await fetch("/api/v1/health")).json()) },
-        null,
-        2,
-      );
+      const { audit, daily, ...stats } = data;
+      const health = await (await fetch("/api/v1/health")).json();
+      if (route !== "Admin") return;
+      $("stats").innerHTML =
+        "<section>" +
+        Object.entries({ ...stats, ...health })
+          .map(([k, n]) =>
+            card(
+              k,
+              '<strong class="score">' +
+                esc(typeof n === "boolean" ? (n ? "Yes" : "No") : n) +
+                "</strong>",
+            ),
+          )
+          .join("") +
+        "</section>" +
+        card(
+          "Daily AI requests",
+          daily
+            ?.map(
+              (r) =>
+                p(r.day + " · " + r.requests) +
+                bar(
+                  (r.requests * 100) /
+                    Math.max(1, ...daily.map((x) => x.requests)),
+                ),
+            )
+            .join("") || p("No requests in range."),
+        ) +
+        card(
+          "Recent audit log",
+          audit
+            ?.map((a) =>
+              p(new Date(a.created_at).toLocaleString() + " · " + a.event),
+            )
+            .join("") || p("No events yet."),
+        );
       break;
     }
     case "delete":
@@ -1503,7 +1829,7 @@ async function act(code) {
       location.replace("/");
       break;
     case "logout":
-      await checked(db.auth.signOut());
+      await checked(db.auth.signOut({ scope: "local" }));
       location.replace("/");
       break;
   }
@@ -1579,6 +1905,7 @@ document.oninput = (e) => {
   }
   if (id === "period") {
     period = value;
+    dashQuery = $("dashQuery").value;
     render();
   }
   if (id === "answer") {
@@ -1599,6 +1926,15 @@ document.oninput = (e) => {
 document.onclick = async (e) => {
   const b = e.target.closest("[data-act]");
   if (!b) return;
+  const action = b.dataset.act.split(":")[0];
+  if (
+    savingChat &&
+    ["send", "dropThread", "thread", "fresh", "logout"].includes(action)
+  ) {
+    note("Please wait for the assistant response to save.");
+    return;
+  }
+  if (action === "send") savingChat = true;
   const old = b.textContent;
   b.disabled = true;
   b.textContent = "Working…";
@@ -1607,8 +1943,10 @@ document.onclick = async (e) => {
   } catch (err) {
     note(err.message);
   } finally {
+    if (action === "send") savingChat = false;
     b.disabled = false;
     b.textContent = old;
+    if ($("retry")) cooldown();
   }
 };
 document.onsubmit = async (e) => {
@@ -1622,7 +1960,7 @@ document.onsubmit = async (e) => {
       "Use at least eight characters.",
     );
     if (route === "Forgot") {
-      await checked(
+      await sendOnce(() =>
         db.auth.resetPasswordForEmail(email, { redirectTo: location.origin }),
       );
       note("Check your email for a recovery link.");
@@ -1630,7 +1968,7 @@ document.onsubmit = async (e) => {
     }
     if (route === "Reset") await checked(db.auth.updateUser({ password }));
     if (route === "Sign-up") {
-      await checked(
+      await sendOnce(() =>
         db.auth.signUp({
           email,
           password,

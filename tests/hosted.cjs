@@ -36,11 +36,46 @@ const { chromium } = require("@playwright/test"),
       timeout: 45000,
     });
     await page.waitForSelector("#email");
+    if (process.env.RESUMIND_CHECK === "recovery") {
+      await click("Forgot password?");
+      await page.waitForURL("**/#Forgot");
+      await fill("email", email);
+      const [recovery] = await Promise.all([
+        page.waitForResponse(
+          (r) =>
+            r.url().includes("/auth/v1/recover") &&
+            r.request().method() === "POST",
+        ),
+        page.locator("#auth .primary").click(),
+      ]);
+      assert([200, 429].includes(recovery.status()));
+      await page.waitForSelector("#auth .primary:disabled");
+      await page.reload();
+      await page.waitForSelector("#auth .primary:disabled");
+      console.log(
+        "Recovery HTTP",
+        recovery.status(),
+        "Cooldown persisted. Check delivery separately.",
+      );
+      return;
+    }
     await shot("auth");
     await fill("email", email);
     await fill("password", password);
     await page.locator("#auth button.primary").click();
     await page.waitForSelector("#period");
+    if (process.env.RESUMIND_CHECK === "admin") {
+      await nav("Admin");
+      await click("Load statistics");
+      await page.getByText("Recent audit log").waitFor();
+      await page.getByText("Users", { exact: true }).waitFor();
+      await page.getByText("View metrics", { exact: false }).first().waitFor();
+      await shot("admin");
+      await click("Sign out");
+      await page.waitForSelector('[href="#Login"]');
+      console.log("Admin statistics and audit");
+      return;
+    }
     console.log("login");
     await page.reload();
     await page.waitForSelector("#period");
@@ -71,13 +106,24 @@ const { chromium } = require("@playwright/test"),
     await click("Calculate match");
     await page.waitForSelector(".score");
     await shot("match");
+    await click("Save report");
+    await page.getByText("Report saved privately.").waitFor();
+    console.log("saved match");
     await click("Learning plan");
     await shot("gaps");
     await nav("Builder");
     await fill("version", "Sensor engineer");
+    await fill("part0", "Sample Candidate · தமிழ்");
     await click("Save version");
     await page.getByText("Version saved").waitFor();
     console.log("version");
+    await page.locator('[data-act="restore:0"]').click();
+    assert.match(await page.inputValue("#part0"), /தமிழ்/);
+    const [word] = await Promise.all([
+      page.waitForEvent("download"),
+      click("DOCX"),
+    ]);
+    await word.saveAs(root + "/result.docx");
     const [download] = await Promise.all([
       page.waitForEvent("download"),
       click("Download PDF"),
@@ -119,13 +165,52 @@ const { chromium } = require("@playwright/test"),
       "What should I study next for embedded software roles?",
     );
     await click("Send");
-    await page.waitForSelector('[data-act="thread:0"]');
+    await page
+      .getByText(/Gemini ·/)
+      .first()
+      .waitFor();
     await shot("assistant");
     console.log("chat");
     await nav("Dashboard");
     await click("Refresh");
+    await page.getByRole("button", { name: "Refresh", exact: true }).waitFor();
     await page.getByText("Example Sensors · Assessment").first().waitFor();
+    await page.waitForSelector('[data-act="matchview:0"]');
+    for (const width of [390, 768, 1024, 1440]) {
+      await page.setViewportSize({ width, height: 920 });
+      assert(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= innerWidth,
+        ),
+      );
+      if (width === 390) await shot("mobile");
+    }
     await shot("dashboard");
+    for (const period of ["Today", "7 days", "30 days", "90 days"]) {
+      await page.selectOption("#period", period);
+      await page.waitForSelector('[data-act="matchview:0"]');
+      assert(await page.getByText("Weekly activity", { exact: true }).count());
+    }
+    await page.selectOption("#period", "Custom");
+    await fill("startDay", "2000-01-01");
+    await fill("endDay", "2000-02-01");
+    await click("Apply filters");
+    await page.getByText("No activity in this period.").waitFor();
+    await page.selectOption("#period", "All time");
+    await fill("dashQuery", "Example Sensors");
+    await click("Apply filters");
+    const [summary] = await Promise.all([
+      page.waitForEvent("download"),
+      click("Export JSON"),
+    ]);
+    const stats = JSON.parse(fs.readFileSync(await summary.path())).stats;
+    assert(stats.Applications >= 1 && stats.Analyses === 0);
+    await fill("dashQuery", "");
+    await click("Apply filters");
+    await page.locator('[data-act="matchview:0"]').click();
+    await page.waitForURL("**/#Match");
+    await page.waitForSelector(".score");
+    console.log("dashboard filters and match reopened");
     await click("Sign out");
     await page.waitForSelector('[href="#Login"]');
     await click("Log in");
@@ -135,6 +220,13 @@ const { chromium } = require("@playwright/test"),
     await page.waitForSelector("#period");
     await nav("Tracker");
     await page.waitForSelector('[data-act="edit:0"]');
+    await nav("Assistant");
+    await page
+      .getByText(/Gemini ·/)
+      .first()
+      .waitFor();
+    await nav("Interview");
+    await page.waitForSelector('[data-act="dropSession:0"]');
     console.log("relogin");
   } catch (e) {
     console.log(

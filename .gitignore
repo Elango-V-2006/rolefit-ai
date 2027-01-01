@@ -9,3 +9,6 @@ node_modules/
 uploads/
 *.pdf
 *.docx
+tests/*-temp.cjs
+tests/tmp*.cjs
+*.session.json

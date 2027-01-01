@@ -407,3 +407,26 @@ form {
     grid-template-columns: 100%;
   }
 }
+:focus-visible {
+  outline: 3px solid #51dcff;
+  outline-offset: 3px;
+}
+#retry {
+  color: #82e2ff;
+}
+details summary {
+  cursor: pointer;
+  padding: 1rem;
+}
+article,
+.row > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+#view button {
+  white-space: normal;
+  max-width: 100%;
+}
+#stats .score {
+  font-size: 1.65rem;
+}

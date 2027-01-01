@@ -43,12 +43,14 @@ class Acceptance(TestCase):
             ("../x.txt", "text/plain", b"a" * 50),
             ("big.txt", "text/plain", b"a" * 4200000),
         ]:
-            self.assertEqual(
-                self.client.post(
-                    "/api/v1/analyze", data={"file": (BytesIO(b), name, mime)}
-                ).status_code,
-                400,
+            response = self.client.post(
+                "/api/v1/analyze", data={"file": (BytesIO(b), name, mime)}
             )
+            try:
+                self.assertEqual(response.status_code, 400)
+            finally:
+                response.request.environ["wsgi.input"].close()
+                response.close()
 
     def test_ordinary_admin_denied(self):
         with patch(

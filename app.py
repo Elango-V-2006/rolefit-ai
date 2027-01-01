@@ -1,4 +1,7 @@
 import os, time, json, logging, re
+from datetime import date
+from urllib.request import Request, urlopen
+from uuid import uuid4
 from pdf_export import pdf
 from io import BytesIO
 from flask import Flask, jsonify, request, render_template, send_file
@@ -99,7 +102,10 @@ def export():
         not isinstance(data, dict)
         or not data
         or any(
-            k not in HEAD or not isinstance(v, str) or len(v) > 50000
+            k not in HEAD
+            or not isinstance(v, str)
+            or len(v) > 50000
+            or re.search(r"[\x00-\x08\x0b-\x0c\x0e-\x1f]", v)
             for k, v in data.items()
         )
     ):
@@ -114,6 +120,57 @@ def export():
     doc.save(b)
     b.seek(0)
     return send_file(b, as_attachment=True, download_name="Resume.docx")
+
+
+@app.post("/api/v1/document")
+def download():
+    token = request.headers.get("Authorization", "")
+    if not token.startswith("Bearer "):
+        return jsonify(error="Sign in first."), 401
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not re.fullmatch(
+        r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", str(data.get("id"))
+    ):
+        return jsonify(error="Invalid document ID"), 400
+
+    def owned():
+        return cloud(
+            "/rest/v1/resumes?select=object_path,user_id&deleting=eq.false&id=eq."
+            + data["id"],
+            token,
+        )
+
+    try:
+        uid = cloud("/auth/v1/user", token)["id"]
+    except Exception:
+        return jsonify(error="Sign in again."), 401
+    try:
+        rows = owned()
+        if not rows or rows[0]["user_id"] != uid:
+            return jsonify(error="File unavailable."), 404
+        path = rows[0]["object_path"] or ""
+        if not re.fullmatch(re.escape(uid) + r"/[a-f0-9-]{36}[.](pdf|docx|txt)", path):
+            return jsonify(error="Invalid file reference."), 404
+        req = Request(
+            URL
+            + "/storage/v1/object/authenticated/resumes/"
+            + path
+            + "?request="
+            + uuid4().hex,
+            headers={"Authorization": token, "apikey": PK, "Cache-Control": "no-store"},
+        )
+        with urlopen(req, timeout=12) as r:
+            raw = r.read(4194305)
+        if len(raw) > 4194304 or not raw or owned() != rows:
+            return jsonify(error="File changed. Refresh your dashboard."), 409
+        return send_file(
+            BytesIO(raw),
+            as_attachment=True,
+            download_name="Resume." + path.split(".")[-1],
+            mimetype="application/octet-stream",
+        )
+    except Exception:
+        return jsonify(error="File unavailable. Refresh and retry."), 503
 
 
 @app.post("/api/v1/ai")
@@ -132,6 +189,21 @@ def protected():
     if request.path.endswith("admin"):
         if user.get("app_metadata", {}).get("role") != "admin":
             return jsonify(error="Forbidden"), 403
+        window = {}
+        if "start" in d or "end" in d:
+            try:
+                start, end = date.fromisoformat(d["start"]), date.fromisoformat(
+                    d["end"]
+                )
+                if not 0 <= (end - start).days <= 365:
+                    raise ValueError
+            except (ValueError, KeyError, TypeError):
+                return jsonify(error="Choose up to 366 consecutive days."), 400
+            window = cloud(
+                "/rest/v1/rpc/admin_window",
+                token,
+                {"since_date": start.isoformat(), "until_date": end.isoformat()},
+            )
         if "account" in d:
             if (
                 not isinstance(d["account"], str)
@@ -150,7 +222,7 @@ def protected():
             {"enabled": (d.get("enabled") if type(d.get("enabled")) == bool else None)},
         )
         result.update(cloud("/rest/v1/rpc/admin_summary", token, {}))
-        return jsonify(result)
+        return jsonify({**result, **window})
     task = d.get("task")
     data = d.get("data")
     if (
@@ -162,6 +234,7 @@ def protected():
         return jsonify(error="Invalid or oversized request"), 400
     if not cloud("/rest/v1/rpc/reserve_call", token, {}):
         return jsonify(error="AI paused or limit reached. Try later."), 429
+    provider_limited = False
     try:
         result = generate(task, data)
     except Exception as e:
@@ -173,6 +246,11 @@ def protected():
                 else "Gemini unavailable or response invalid."
             )
         }
+        if isinstance(e, RuntimeError) and str(e) == "Gemini returned HTTP 429":
+            provider_limited = True
+            result = {
+                "error": "Gemini has reached its provider quota. Your request was not completed. Retry later or check the project quota."
+            }
     try:
         cloud(
             "/rest/v1/user_activity",
@@ -184,6 +262,8 @@ def protected():
         )
     except Exception:
         logging.warning("Activity write failed")
+    if provider_limited:
+        return jsonify(result), 429
     return jsonify(result), 502 if "error" in result else 200
 
 
